@@ -161,6 +161,8 @@ async def menu_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def main():
     db.init_db()
+    import config
+    logger.info("Loaded ALLOWED_USER_IDS: %s", sorted(config.ALLOWED_USER_IDS))
 
     request = HTTPXRequest(
         connect_timeout=30,
@@ -185,8 +187,6 @@ def main():
     app.add_handler(CommandHandler("delete", session.delete))
     app.add_handler(CommandHandler("tag", session.tag))
     app.add_handler(CommandHandler("untag", session.untag))
-    app.add_handler(CommandHandler("scan", items.scan_dead))
-    app.add_handler(CallbackQueryHandler(items.purge_dead_callback, pattern=r"^purge_dead:"))
 
     # /create conversation
     create_conversation = ConversationHandler(
@@ -224,6 +224,7 @@ def main():
     app.add_handler(CommandHandler("remove", items.remove))
     app.add_handler(CommandHandler("zip", items.zip_download))
     app.add_handler(CommandHandler("clean", items.clean_start))
+    app.add_handler(CommandHandler("scan", items.scan_dead))
     app.add_handler(MessageHandler(
         filters.PHOTO | filters.VIDEO | filters.Document.ALL | filters.ANIMATION | filters.AUDIO | filters.VOICE,
         items.handle_upload,
@@ -245,6 +246,7 @@ def main():
     app.add_handler(CallbackQueryHandler(items.filter_callback, pattern=r"^filter:"))
     app.add_handler(CallbackQueryHandler(items.clean_callback, pattern=r"^clean_del:"))
     app.add_handler(CallbackQueryHandler(items.clean_page_callback, pattern=r"^clean_page:"))
+    app.add_handler(CallbackQueryHandler(items.purge_dead_callback, pattern=r"^purge_dead:"))
     app.add_handler(CallbackQueryHandler(items.noop_callback, pattern=r"^noop$"))
 
     # settings
@@ -272,7 +274,6 @@ def main():
             webhook_url=webhook_url,
             drop_pending_updates=True,
         )
-
 
 if __name__ == "__main__":
     main()
