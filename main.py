@@ -107,6 +107,7 @@ BOT_COMMANDS = [
     BotCommand("clean", "Bulk delete items from session"),
     BotCommand("settings", "Your preferences"),
     BotCommand("help", "All commands"),
+    BotCommand("scan", "Scan for dead/deleted files"), 
 ]
 
 
