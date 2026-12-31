@@ -184,6 +184,8 @@ def main():
     app.add_handler(CommandHandler("delete", session.delete))
     app.add_handler(CommandHandler("tag", session.tag))
     app.add_handler(CommandHandler("untag", session.untag))
+    app.add_handler(CommandHandler("scan", items.scan_dead))
+    app.add_handler(CallbackQueryHandler(items.purge_dead_callback, pattern=r"^purge_dead:"))
 
     # /create conversation
     create_conversation = ConversationHandler(
