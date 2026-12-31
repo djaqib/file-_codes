@@ -78,9 +78,20 @@ def _is_upload_stopped(owner_id: int, session_id: int) -> bool:
 
 
 # ---------- milestone progress confirmations ----------
+
 PROGRESS_MILESTONE = 25
 UPLOAD_BATCH_DELAY = 4.0
 _pending_uploads = {}
+
+
+def _safe_remove_job(job):
+    if not job:
+        return
+    try:
+        if not getattr(job, "removed", False):
+            job.schedule_removal()
+    except Exception:
+        pass
 
 
 async def _emit_progress_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, final: bool = False):
@@ -138,6 +149,7 @@ async def _send_batched_confirmation(context: ContextTypes.DEFAULT_TYPE):
     pending = _pending_uploads.get(chat_id)
     if not pending:
         return
+    pending["job"] = None
     if pending["count"] < PROGRESS_MILESTONE:
         return
     await _emit_progress_message(context, chat_id, final=False)
@@ -147,9 +159,8 @@ async def flush_upload_progress(context: ContextTypes.DEFAULT_TYPE, chat_id: int
     pending = _pending_uploads.get(chat_id)
     if not pending:
         return
-    if pending.get("job"):
-        pending["job"].schedule_removal()
-        pending["job"] = None
+    _safe_remove_job(pending.get("job"))
+    pending["job"] = None
     await _emit_progress_message(context, chat_id, final=True)
 
 
@@ -166,25 +177,20 @@ def _schedule_upload_confirmation(update: Update, context: ContextTypes.DEFAULT_
     pending["count"] += 1
     pending["session_id"] = session_id
 
-    if pending["count"] >= PROGRESS_MILESTONE:
-        if pending["job"]:
-            pending["job"].schedule_removal()
-            pending["job"] = None
-        if context.job_queue:
-            pending["job"] = context.job_queue.run_once(
-                _send_batched_confirmation,
-                0.5,
-                data={"chat_id": chat_id},
-            )
-    else:
-        if pending["job"]:
-            pending["job"].schedule_removal()
-        if context.job_queue:
-            pending["job"] = context.job_queue.run_once(
-                _send_batched_confirmation,
-                UPLOAD_BATCH_DELAY,
-                data={"chat_id": chat_id},
-            )
+    _safe_remove_job(pending.get("job"))
+    pending["job"] = None
+
+    if not context.job_queue:
+        return
+
+    delay = 0.5 if pending["count"] >= PROGRESS_MILESTONE else UPLOAD_BATCH_DELAY
+    pending["job"] = context.job_queue.run_once(
+        _send_batched_confirmation,
+        delay,
+        data={"chat_id": chat_id},
+    )
+
+
 # -----------------------------------------------
 
 
