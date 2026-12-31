@@ -208,7 +208,7 @@ def main():
             CommandHandler("create", session.create_start),
             CommandHandler("start", session.create_cancel),
         ],
-        per_message=True,
+        per_message=False,
     )
     app.add_handler(create_conversation)
 
