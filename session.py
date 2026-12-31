@@ -1,332 +1,313 @@
-from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
+from datetime import datetime, timedelta, timezone
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes, ConversationHandler
 
 import db
-from utils import restricted, parse_duration, back_to_menu_keyboard, md, is_expired
+from utils import back_to_menu_keyboard, md, restricted
 
-MAIN_MENU_CARD_TEXT = (
-    "\U0001F47B *GHOST'S STORAGE*\n"
-    "\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\n\n"
-    "Hey *{name}* \u2014 your files, stored forever, even if this bot disappears.\n\n"
-    "Pick an option below \u2193"
-)
-
-# Conversation states for the /create name+description flow.
 NAME, DESC = range(2)
 
+DURATION_MAP = {
+    "24h": timedelta(hours=24),
+    "7d": timedelta(days=7),
+    "30d": timedelta(days=30),
+    "90d": timedelta(days=90),
+}
 
-def main_menu_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("\U0001F4E5 New Upload", callback_data="menu:upload"),
-         InlineKeyboardButton("\U0001F4C1 My Cloud", callback_data="menu:cloud")],
-        [InlineKeyboardButton("\U0001F464 Profile", callback_data="menu:profile"),
-         InlineKeyboardButton("\U0001F511 Open Code", callback_data="menu:opencode")],
-        [InlineKeyboardButton("\u2699\ufe0f Settings", callback_data="menu:settings"),
-         InlineKeyboardButton("\u2753 Help", callback_data="menu:help")],
-    ])
+
+def _cancel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[InlineKeyboardButton("❌ Cancel", callback_data="create:cancel")]]
+    )
 
 
 @restricted
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Deep link support: tapping a t.me/yourbot?start=CODE link.
-    # FIX: This now works for BOTH owners and recipients. We show the public
-    # share card (Open/Cancel) without the owner-only gate.
     if context.args:
-        code = context.args[0]
-        session = db.get_session_by_code(code)
-        if not session:
-            await update.effective_message.reply_text("Session not found.")
-            return
-        if is_expired(session):
-            await update.effective_message.reply_text("This share has expired.")
-            return
-        from items import build_share_card
-        bot = await context.bot.get_me()
-        text, keyboard = build_share_card(session, bot.username)
-        await update.effective_message.reply_text(
-            text, parse_mode="Markdown", reply_markup=keyboard
-        )
+        code = context.args[0].strip()
+        from items import deliver_session
+
+        await deliver_session(update, context, code=code)
         return
 
-    name = update.effective_user.first_name or "there"
-    await update.effective_message.reply_text(
-        MAIN_MENU_CARD_TEXT.format(name=md(name)),
-        parse_mode="Markdown",
-        reply_markup=main_menu_keyboard(),
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("📥 New Upload", callback_data="menu:upload"),
+                InlineKeyboardButton("📁 My Cloud", callback_data="menu:cloud"),
+            ],
+            [
+                InlineKeyboardButton("👤 Profile", callback_data="menu:profile"),
+                InlineKeyboardButton("🔑 Open Code", callback_data="menu:opencode"),
+            ],
+            [
+                InlineKeyboardButton("⚙️ Settings", callback_data="menu:settings"),
+                InlineKeyboardButton("❓ Help", callback_data="menu:help"),
+            ],
+        ]
     )
-
-
-@restricted
-async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    owner_id = update.effective_user.id
-    sessions = db.list_sessions(owner_id, limit=1000)
-    open_count = sum(1 for s in sessions if s["status"] == "open")
-    total_items = sum(len(db.get_items(s["id"])) for s in sessions)
-    user = update.effective_user
-    await update.effective_message.reply_text(
-        f"\U0001F464 *Profile*\n\n"
-        f"Name: {md(user.full_name)}\n"
-        f"User ID: `{owner_id}`\n"
-        f"Sessions: {len(sessions)} ({open_count} open)\n"
-        f"Total items stored: {total_items}",
-        parse_mode="Markdown",
-        reply_markup=back_to_menu_keyboard(),
+    text = (
+        "👻 *Ghost's Inventory*\n"
+        "──────────\n"
+        "Use /create to start a session, or pick an option below."
     )
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text, parse_mode="Markdown", reply_markup=keyboard)
+    else:
+        await update.effective_message.reply_text(text, parse_mode="Markdown", reply_markup=keyboard)
 
-
-# ---------- /create as a name -> description -> confirm conversation ----------
 
 @restricted
 async def create_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     owner_id = update.effective_user.id
-    existing = db.get_active_session(owner_id)
-    if existing:
-        await update.effective_message.reply_text(
-            f"You already have an open session (`{existing['code']}`). "
-            f"Send files now, or /stop to finish it first.",
-            parse_mode="Markdown",
-        )
-        return ConversationHandler.END
+    session = db.create_session(owner_id)
+    context.user_data["create_session_id"] = session["id"]
+    context.user_data["create_code"] = session["code"]
 
-    # Old-style fast path: "/create My Label" skips the conversation entirely.
-    if context.args:
-        label = " ".join(context.args)
-        session_row = db.create_session(owner_id, label)
-        from items import send_management_card
-        await send_management_card(update, context, session_row["code"], saved=True)
-        return ConversationHandler.END
-
-    keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton("\u23ED\ufe0f Skip", callback_data="create:skipname"),
-        InlineKeyboardButton("\u274C Cancel", callback_data="create:cancel"),
-    ]])
-    await update.effective_message.reply_text(
-        "\U0001F4E5 *New storage session*\n\nSend a *name* for it (e.g. _Vacation Photos_), or Skip:",
-        parse_mode="Markdown",
-        reply_markup=keyboard,
+    keyboard = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("⏭ Skip name", callback_data="create:skipname")],
+            [InlineKeyboardButton("❌ Cancel", callback_data="create:cancel")],
+        ]
     )
+    text = (
+        f"📥 Started session `{session['code']}`.\n"
+        "Send a name/label for this session, or tap *Skip name*."
+    )
+    if update.callback_query:
+        await update.callback_query.answer()
+        await update.callback_query.edit_message_text(text, parse_mode="Markdown", reply_markup=keyboard)
+    else:
+        await update.effective_message.reply_text(text, parse_mode="Markdown", reply_markup=keyboard)
     return NAME
 
 
-async def _ask_description(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyboard = InlineKeyboardMarkup([[
-        InlineKeyboardButton("\u23ED\ufe0f Skip", callback_data="create:skipdesc"),
-        InlineKeyboardButton("\u274C Cancel", callback_data="create:cancel"),
-    ]])
-    await update.effective_message.reply_text(
-        "\U0001F4DD Add a short *description* for this storage (shown when someone opens the code), or Skip:",
-        parse_mode="Markdown",
-        reply_markup=keyboard,
+async def create_skip_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    keyboard = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("⏭ Skip description", callback_data="create:skipdesc")],
+            [InlineKeyboardButton("❌ Cancel", callback_data="create:cancel")],
+        ]
     )
+    await query.edit_message_text("Send a short description, or tap *Skip description*.", parse_mode="Markdown", reply_markup=keyboard)
+    return DESC
 
 
 async def create_receive_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["pending_label"] = update.message.text.strip()
-    await _ask_description(update, context)
-    return DESC
-
-
-async def create_skip_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.callback_query.answer()
-    context.user_data["pending_label"] = None
-    await _ask_description(update, context)
-    return DESC
-
-
-async def _finalize_create(update: Update, context: ContextTypes.DEFAULT_TYPE, description: str | None):
     owner_id = update.effective_user.id
-    label = context.user_data.pop("pending_label", None)
-    session_row = db.create_session(owner_id, label)
-    if description:
-        db.set_description(owner_id, session_row["id"], description)
-    from items import send_management_card
-    await send_management_card(update, context, session_row["code"], saved=True)
+    session_id = context.user_data.get("create_session_id")
+    label = update.message.text.strip()[:120]
+    if session_id and label:
+        db.rename_session(owner_id, session_id, label)
 
-
-async def create_receive_desc(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await _finalize_create(update, context, update.message.text.strip())
-    return ConversationHandler.END
+    keyboard = InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("⏭ Skip description", callback_data="create:skipdesc")],
+            [InlineKeyboardButton("❌ Cancel", callback_data="create:cancel")],
+        ]
+    )
+    await update.message.reply_text("Got it. Send a short description, or tap *Skip description*.", parse_mode="Markdown", reply_markup=keyboard)
+    return DESC
 
 
 async def create_skip_desc(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.callback_query.answer()
-    await _finalize_create(update, context, None)
+    query = update.callback_query
+    await query.answer()
+    code = context.user_data.get("create_code")
+    await query.edit_message_text(f"✅ Ready (`{code}`). Send your files now, then run /stop.", parse_mode="Markdown")
+    return ConversationHandler.END
+
+
+async def create_receive_desc(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    owner_id = update.effective_user.id
+    session_id = context.user_data.get("create_session_id")
+    code = context.user_data.get("create_code")
+    desc = update.message.text.strip()[:500]
+    if session_id:
+        db.set_description(owner_id, session_id, desc)
+    await update.message.reply_text(f"✅ Saved details for `{code}`. Send your files now, then run /stop.", parse_mode="Markdown")
     return ConversationHandler.END
 
 
 async def create_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    owner_id = update.effective_user.id
+    session_id = context.user_data.pop("create_session_id", None)
+    context.user_data.pop("create_code", None)
+    if session_id:
+        db.delete_session(owner_id, session_id)
     if update.callback_query:
         await update.callback_query.answer()
-    context.user_data.pop("pending_label", None)
-    await update.effective_message.reply_text("Cancelled.")
+        await update.callback_query.edit_message_text("Cancelled.")
+    else:
+        await update.effective_message.reply_text("Cancelled.")
     return ConversationHandler.END
 
 
 @restricted
 async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     owner_id = update.effective_user.id
-    session_row = db.close_active_session(owner_id)
-    if not session_row:
-        await update.effective_message.reply_text("No open session to stop. /create to start one.")
+    closed = db.close_active_session(owner_id)
+    if not closed:
+        await update.effective_message.reply_text("No open session to close.")
         return
     from items import send_management_card
-    await send_management_card(update, context, session_row["code"], saved=True)
+
+    await send_management_card(update, context, closed["code"], saved=True)
 
 
 @restricted
 async def open_code(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/open <code> [password] -- delivers this command's actual file-sending
-    logic lives in handlers/items.py:deliver_session, imported here to avoid
-    a circular import."""
     from items import deliver_session
-    await deliver_session(update, context)
+
+    code = context.args[0] if context.args else None
+    password = context.args[1] if len(context.args) > 1 else None
+    await deliver_session(update, context, code=code, password=password)
 
 
 @restricted
 async def list_sessions(update: Update, context: ContextTypes.DEFAULT_TYPE):
     owner_id = update.effective_user.id
-    sessions = db.list_sessions(owner_id)
+    sessions = db.list_sessions(owner_id, limit=20)
     if not sessions:
-        await update.message.reply_text("No sessions yet. /create to start one.")
+        await update.effective_message.reply_text("No sessions yet. Use /create to start one.")
         return
-    lines = []
+    lines = ["📦 *Your Sessions*"]
     for s in sessions:
-        marker = "\U0001F7E2" if s["status"] == "open" else "\u26AA"
-        label = f" \u2013 {md(s['label'])}" if s["label"] else ""
-        lines.append(f"{marker} `{s['code']}`{label}")
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+        badge = "🟢" if s["status"] == "open" else "⚪"
+        label = md(s["label"] or "Untitled")
+        lines.append(f"{badge} `{s['code']}` — {label}")
+    await update.effective_message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
 @restricted
 async def search(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("Usage: /search <term>")
+        await update.effective_message.reply_text("Usage: /search <term>")
         return
     term = " ".join(context.args)
-    owner_id = update.effective_user.id
-    results = db.search_sessions(owner_id, term)
-    if not results:
-        await update.message.reply_text(f"No sessions matching '{term}'.")
+    matches = db.search_sessions(update.effective_user.id, term)
+    if not matches:
+        await update.effective_message.reply_text(f"No sessions matching `{md(term)}`.", parse_mode="Markdown")
         return
-    lines = [f"`{s['code']}` \u2013 {md(s['label']) if s['label'] else '(untitled)'}" for s in results]
-    await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+    lines = [f"🔍 *Matches for {md(term)}*"]
+    for s in matches:
+        lines.append(f"• `{s['code']}` — {md(s['label'] or 'Untitled')}")
+    await update.effective_message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
 @restricted
 async def share_details(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    session = await _resolve_target_session(update, context)
-    if not session:
-        return
-    from items import send_management_card
-    await send_management_card(update, context, session["code"], saved=False)
-
-
-@restricted
-async def edit(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/edit <code> -- reopen a closed session so more files can be added."""
     if not context.args:
-        await update.message.reply_text("Usage: /edit <code>")
+        await update.effective_message.reply_text("Usage: /share <code>")
         return
-    owner_id = update.effective_user.id
-    session = db.get_session_by_code(context.args[0])
-    if not session or session["owner_id"] != owner_id:
-        await update.message.reply_text("Session not found.")
-        return
-    db.reopen_session(owner_id, session["id"])
-    await update.message.reply_text(f"Reopened `{session['code']}`. Send more files, then /stop.", parse_mode="Markdown")
+    from items import send_share_card
+
+    await send_share_card(update, context, context.args[0].strip())
 
 
 @restricted
-async def label(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/label <code> <new label>"""
-    if len(context.args) < 2:
-        await update.message.reply_text("Usage: /label <code> <new label>")
-        return
+async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
     owner_id = update.effective_user.id
-    code, new_label = context.args[0], " ".join(context.args[1:])
-    session = db.get_session_by_code(code)
-    if not session or session["owner_id"] != owner_id:
-        await update.message.reply_text("Session not found.")
-        return
-    db.rename_session(owner_id, session["id"], new_label)
-    await update.message.reply_text(f"Renamed `{code}` to \u201c{md(new_label)}\u201d.", parse_mode="Markdown")
-
-
-@restricted
-async def duration(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/duration <code> <24h|7d|30d|90d|off>"""
-    if len(context.args) < 2:
-        await update.message.reply_text("Usage: /duration <code> <24h|7d|30d|90d|off>")
-        return
-    owner_id = update.effective_user.id
-    session = db.get_session_by_code(context.args[0])
-    if not session or session["owner_id"] != owner_id:
-        await update.message.reply_text("Session not found.")
-        return
-    try:
-        expires_at = parse_duration(context.args[1])
-    except ValueError as e:
-        await update.message.reply_text(str(e))
-        return
-    db.set_expiry(owner_id, session["id"], expires_at)
-    await update.message.reply_text(
-        f"Expiry for `{session['code']}` set to {expires_at or 'never'}.", parse_mode="Markdown"
+    sessions = db.list_sessions(owner_id, limit=100)
+    active = db.get_active_session(owner_id)
+    active_code = active["code"] if active else "none"
+    await update.effective_message.reply_text(
+        f"👤 *Profile*\nID: `{owner_id}`\nSessions: {len(sessions)}\nActive: `{active_code}`",
+        parse_mode="Markdown",
     )
 
 
 @restricted
-async def delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/delete <code>"""
+async def edit(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("Usage: /delete <code>")
+        await update.effective_message.reply_text("Usage: /edit <code>")
         return
-    owner_id = update.effective_user.id
-    session = db.get_session_by_code(context.args[0])
-    if not session or session["owner_id"] != owner_id:
-        await update.message.reply_text("Session not found.")
+    code = context.args[0].strip()
+    session = db.get_session_by_code(code)
+    if not session or session["owner_id"] != update.effective_user.id:
+        await update.effective_message.reply_text("Session not found.")
         return
-    db.delete_session(owner_id, session["id"])
-    await update.message.reply_text(f"Deleted `{session['code']}`.", parse_mode="Markdown")
+    db.reopen_session(update.effective_user.id, session["id"])
+    await update.effective_message.reply_text(f"Reopened `{code}`. Send files, then /stop.", parse_mode="Markdown")
+
+
+@restricted
+async def label(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if len(context.args) < 2:
+        await update.effective_message.reply_text("Usage: /label <code> <new label>")
+        return
+    code = context.args[0].strip()
+    new_label = " ".join(context.args[1:]).strip()
+    session = db.get_session_by_code(code)
+    if not session or session["owner_id"] != update.effective_user.id:
+        await update.effective_message.reply_text("Session not found.")
+        return
+    db.rename_session(update.effective_user.id, session["id"], new_label)
+    await update.effective_message.reply_text(f"Renamed `{code}` to {md(new_label)}.", parse_mode="Markdown")
+
+
+@restricted
+async def duration(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if len(context.args) < 2:
+        await update.effective_message.reply_text("Usage: /duration <code> <24h|7d|30d|90d|off>")
+        return
+    code = context.args[0].strip()
+    choice = context.args[1].strip().lower()
+    session = db.get_session_by_code(code)
+    if not session or session["owner_id"] != update.effective_user.id:
+        await update.effective_message.reply_text("Session not found.")
+        return
+    if choice == "off":
+        expires_at = None
+    elif choice in DURATION_MAP:
+        expires_at = datetime.now(timezone.utc) + DURATION_MAP[choice]
+    else:
+        await update.effective_message.reply_text("Choose one of: 24h, 7d, 30d, 90d, off.")
+        return
+    db.set_expiry(update.effective_user.id, session["id"], expires_at)
+    await update.effective_message.reply_text(f"Updated expiry for `{code}`.", parse_mode="Markdown")
+
+
+@restricted
+async def delete(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.effective_message.reply_text("Usage: /delete <code>")
+        return
+    code = context.args[0].strip()
+    session = db.get_session_by_code(code)
+    if not session or session["owner_id"] != update.effective_user.id:
+        await update.effective_message.reply_text("Session not found.")
+        return
+    db.delete_session(update.effective_user.id, session["id"])
+    await update.effective_message.reply_text(f"🗑 Deleted `{code}`.", parse_mode="Markdown")
 
 
 @restricted
 async def tag(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/tag <code> <tag1> <tag2> ..."""
     if len(context.args) < 2:
-        await update.message.reply_text("Usage: /tag <code> <tag1> [tag2 ...]")
+        await update.effective_message.reply_text("Usage: /tag <code> <tag1> [tag2 ...]")
         return
-    owner_id = update.effective_user.id
-    session = db.get_session_by_code(context.args[0])
-    if not session or session["owner_id"] != owner_id:
-        await update.message.reply_text("Session not found.")
+    code = context.args[0].strip()
+    session = db.get_session_by_code(code)
+    if not session or session["owner_id"] != update.effective_user.id:
+        await update.effective_message.reply_text("Session not found.")
         return
     db.add_tags(session["id"], context.args[1:])
-    await update.message.reply_text(f"Tagged `{session['code']}`.", parse_mode="Markdown")
+    await update.effective_message.reply_text(f"Tagged `{code}`.", parse_mode="Markdown")
 
 
 @restricted
 async def untag(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/untag <code>"""
     if not context.args:
-        await update.message.reply_text("Usage: /untag <code>")
+        await update.effective_message.reply_text("Usage: /untag <code>")
         return
-    owner_id = update.effective_user.id
-    session = db.get_session_by_code(context.args[0])
-    if not session or session["owner_id"] != owner_id:
-        await update.message.reply_text("Session not found.")
+    code = context.args[0].strip()
+    session = db.get_session_by_code(code)
+    if not session or session["owner_id"] != update.effective_user.id:
+        await update.effective_message.reply_text("Session not found.")
         return
     db.clear_tags(session["id"])
-    await update.message.reply_text(f"Cleared tags on `{session['code']}`.", parse_mode="Markdown")
-
-
-async def _resolve_target_session(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Shared helper: /command <code> -> session, with ownership + existence checks."""
-    owner_id = update.effective_user.id
-    if context.args:
-        session = db.get_session_by_code(context.args[0])
-    else:
-        session = db.get_active_session(owner_id)
-    if not session or session["owner_id"] != owner_id:
-        await update.message.reply_text("Session not found. Usage: /command <code>")
-        return None
-    return session
+    await update.effective_message.reply_text(f"Cleared tags for `{code}`.", parse_mode="Markdown")
