@@ -3,7 +3,6 @@ import os
 import re
 import threading
 
-
 from telegram import Update, BotCommand
 from telegram.request import HTTPXRequest
 from telegram.error import TimedOut, Conflict
@@ -125,20 +124,8 @@ async def menu_router(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await help_command(update, context)
 
 
-# ---------- keep-alive web server ----------
-
-
-
-
-
-
-
-
-
 def main():
     db.init_db()
-
-    
 
     request = HTTPXRequest(
         connect_timeout=30,
@@ -209,7 +196,7 @@ def main():
         items.auto_open,
     ))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, items.handle_text_message))
-    
+
     # inline buttons
     app.add_handler(CallbackQueryHandler(items.open_share_callback, pattern=r"^open_share:"))
     app.add_handler(CallbackQueryHandler(items.cancel_share_callback, pattern=r"^cancel_share$"))
@@ -230,18 +217,24 @@ def main():
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CallbackQueryHandler(menu_router, pattern=r"^menu:(cloud|profile|opencode|settings|help|root)$"))
 
-    logger.info("Bot starting with webhooks...")
+    port = int(os.environ.get("PORT", 10000))
+    use_polling = os.getenv("USE_POLLING", "").strip().lower() in ("1", "true", "yes", "on")
 
-    PORT = int(os.environ.get("PORT", 10000))
-    WEBHOOK_URL = f"https://file-codes.onrender.com/{BOT_TOKEN}"
-
-    app.run_webhook(
-        listen="0.0.0.0",
-        port=PORT,
-        url_path=BOT_TOKEN, 
-        webhook_url=WEBHOOK_URL,
-        drop_pending_updates=True,
-    )
+    if use_polling:
+        from health_server import start_health_server
+        start_health_server()
+        logger.warning("Polling mode enabled; starting long polling")
+        app.run_polling(drop_pending_updates=True)
+    else:
+        webhook_url = f"https://file-codes.onrender.com/{BOT_TOKEN}"
+        logger.info("Bot starting with webhooks...")
+        app.run_webhook(
+            listen="0.0.0.0",
+            port=port,
+            url_path=BOT_TOKEN,
+            webhook_url=webhook_url,
+            drop_pending_updates=True,
+        )
 
 
 if __name__ == "__main__":
