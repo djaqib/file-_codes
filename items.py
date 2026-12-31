@@ -1,16 +1,21 @@
 import asyncio
+import io
+import re
 import time
+import uuid
+import zipfile
 from urllib.parse import quote
 
 from telegram import (
     Update,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
+    InputFile,
     InputMediaPhoto,
     InputMediaVideo,
 )
 from telegram.ext import ContextTypes
-from telegram.error import TimedOut, RetryAfter
+from telegram.error import TimedOut, RetryAfter, BadRequest
 
 import db
 from config import VAULT_CHANNEL_ID
@@ -30,6 +35,14 @@ JUMP_SIZE = 30
 FLOOD_DELAY = 3.5
 ALBUM_DELAY = 0.25
 ALBUM_MAX_SIZE = 10
+
+# ---------- ZIP limits (Render RAM safety & Bot API get_file limits) ----------
+ZIP_MAX_ITEMS = 75
+ZIP_MAX_BYTES = 45 * 1024 * 1024  # 45 MB uncompressed guard
+
+# ---------- Dead-file scan settings ----------
+SCAN_DELAY = 0.15
+SCAN_MAX_ITEMS_PER_RUN = 400
 
 # ---------- upload pacing & flood-wait coordination ----------
 UPLOAD_DELAY = 1.2
@@ -126,7 +139,6 @@ async def _send_batched_confirmation(context: ContextTypes.DEFAULT_TYPE):
     if not pending:
         return
     if pending["count"] < PROGRESS_MILESTONE:
-        # Keep accumulating until the milestone or until /stop flushes.
         return
     await _emit_progress_message(context, chat_id, final=False)
 
@@ -224,7 +236,6 @@ async def handle_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     session = db.get_active_session(owner_id)
     if not session:
-        # If the user just ran /stop while 300 videos were queued, drop the rest quietly.
         if _stopped_sessions.get(owner_id):
             return
         session = db.create_session(owner_id)
@@ -361,44 +372,50 @@ async def auto_open(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_share_card(update, context, code)
 
 
-def build_pagination_keyboard(code: str, page: int, total_pages: int) -> InlineKeyboardMarkup | None:
-    if total_pages <= 1:
-        return None
+def build_pagination_keyboard(code: str, page: int, total_pages: int, file_filter: str = "all") -> InlineKeyboardMarkup:
+    rows = []
+    if total_pages > 1:
+        nav_row = []
+        if page > 1:
+            nav_row.append(InlineKeyboardButton("◀", callback_data=f"page:{code}:{page-1}"))
 
-    nav_row = []
-    if page > 1:
-        nav_row.append(InlineKeyboardButton("◀", callback_data=f"page:{code}:{page-1}"))
+        window = 1
+        start = max(1, page - window)
+        end = min(total_pages, page + window)
 
-    window = 1
-    start = max(1, page - window)
-    end = min(total_pages, page + window)
+        if start > 1:
+            nav_row.append(InlineKeyboardButton("1", callback_data=f"page:{code}:1"))
+            if start > 2:
+                nav_row.append(InlineKeyboardButton("…", callback_data="noop"))
+        for p in range(start, end + 1):
+            label = f"·{p}·" if p == page else str(p)
+            nav_row.append(InlineKeyboardButton(label, callback_data=f"page:{code}:{p}"))
+        if end < total_pages:
+            if end < total_pages - 1:
+                nav_row.append(InlineKeyboardButton("…", callback_data="noop"))
+            nav_row.append(InlineKeyboardButton(str(total_pages), callback_data=f"page:{code}:{total_pages}"))
 
-    if start > 1:
-        nav_row.append(InlineKeyboardButton("1", callback_data=f"page:{code}:1"))
-        if start > 2:
-            nav_row.append(InlineKeyboardButton("…", callback_data="noop"))
-    for p in range(start, end + 1):
-        label = f"·{p}·" if p == page else str(p)
-        nav_row.append(InlineKeyboardButton(label, callback_data=f"page:{code}:{p}"))
-    if end < total_pages:
-        if end < total_pages - 1:
-            nav_row.append(InlineKeyboardButton("…", callback_data="noop"))
-        nav_row.append(InlineKeyboardButton(str(total_pages), callback_data=f"page:{code}:{total_pages}"))
+        if page < total_pages:
+            nav_row.append(InlineKeyboardButton("▶", callback_data=f"page:{code}:{page+1}"))
 
-    if page < total_pages:
-        nav_row.append(InlineKeyboardButton("▶", callback_data=f"page:{code}:{page+1}"))
+        rows.append(nav_row)
 
-    rows = [nav_row]
+        if total_pages > 50:
+            jump_row = []
+            if page > JUMP_SIZE:
+                jump_row.append(InlineKeyboardButton(f"«{JUMP_SIZE}", callback_data=f"page:{code}:{max(1, page - JUMP_SIZE)}"))
+            if page + JUMP_SIZE <= total_pages:
+                jump_row.append(InlineKeyboardButton(f"{JUMP_SIZE}»", callback_data=f"page:{code}:{min(total_pages, page + JUMP_SIZE)}"))
+            if jump_row:
+                rows.append(jump_row)
 
-    if total_pages > 50:
-        jump_row = []
-        if page > JUMP_SIZE:
-            jump_row.append(InlineKeyboardButton(f"«{JUMP_SIZE}", callback_data=f"page:{code}:{max(1, page - JUMP_SIZE)}"))
-        if page + JUMP_SIZE <= total_pages:
-            jump_row.append(InlineKeyboardButton(f"{JUMP_SIZE}»", callback_data=f"page:{code}:{min(total_pages, page + JUMP_SIZE)}"))
-        if jump_row:
-            rows.append(jump_row)
-
+    filter_row = [
+        InlineKeyboardButton(("·All·" if file_filter == "all" else "All"), callback_data=f"filter:{code}:all"),
+        InlineKeyboardButton(("·Photos·" if file_filter == "photo" else "Photos"), callback_data=f"filter:{code}:photo"),
+        InlineKeyboardButton(("·Videos·" if file_filter == "video" else "Videos"), callback_data=f"filter:{code}:video"),
+        InlineKeyboardButton(("·Docs·" if file_filter == "document" else "Docs"), callback_data=f"filter:{code}:document"),
+    ]
+    rows.append(filter_row)
     return InlineKeyboardMarkup(rows)
 
 
@@ -489,9 +506,20 @@ async def _send_media_group_with_retry(
     return False
 
 
-async def _send_page(update: Update, context: ContextTypes.DEFAULT_TYPE, session: dict, code: str, page: int):
-    all_items = db.get_items(session["id"])
+async def _send_page(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    session: dict,
+    code: str,
+    page: int,
+    file_filter: str = "all",
+):
+    all_items = db.get_items_by_type(session["id"], file_filter)
     total = len(all_items)
+    if total == 0:
+        await _reply(update, f"No items matching filter `{md(file_filter)}` in this session.", parse_mode="Markdown")
+        return
+
     total_pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
     page = max(1, min(page, total_pages))
     start = (page - 1) * PAGE_SIZE
@@ -536,8 +564,9 @@ async def _send_page(update: Update, context: ContextTypes.DEFAULT_TYPE, session
             await _copy_single_with_retry(update, context, chat_id, item, notified_ref)
             idx += 1
 
-    keyboard = build_pagination_keyboard(code, page, total_pages)
-    text = f"Page {page}/{total_pages} — items {start + 1}–{min(start + PAGE_SIZE, total)} of {total}"
+    keyboard = build_pagination_keyboard(code, page, total_pages, file_filter=file_filter)
+    filter_label = "" if file_filter == "all" else f" [{file_filter}]"
+    text = f"Page {page}/{total_pages}{filter_label} — items {start + 1}–{min(start + PAGE_SIZE, total)} of {total}"
     await _reply(update, text, reply_markup=keyboard)
 
 
@@ -553,7 +582,28 @@ async def page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if is_expired(session):
         await query.message.reply_text("This share has expired.")
         return
-    await _send_page(update, context, session, code, int(page_str))
+    active_filter = context.user_data.get(f"filter:{code}", "all")
+    await _send_page(update, context, session, code, int(page_str), file_filter=active_filter)
+
+
+@restricted
+async def filter_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    parts = query.data.split(":", 2)
+    if len(parts) < 3:
+        return
+    _, code, file_filter = parts
+    file_filter = file_filter.strip().lower()
+    session = db.get_session_by_code(code)
+    if not session:
+        await query.message.reply_text("No session found with that code.")
+        return
+    if is_expired(session):
+        await query.message.reply_text("This share has expired.")
+        return
+    context.user_data[f"filter:{code}"] = file_filter
+    await _send_page(update, context, session, code, page=1, file_filter=file_filter)
 
 
 @restricted
@@ -810,26 +860,453 @@ async def remove(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await message.reply_text("🗑 Removed.")
 
 
+def _safe_zip_name(index: int, item: dict, used_names: set[str]) -> str:
+    ftype = item.get("file_type") or "item"
+    ext_map = {
+        "photo": ".jpg",
+        "video": ".mp4",
+        "animation": ".mp4",
+        "audio": ".mp3",
+        "voice": ".ogg",
+        "text": ".txt",
+        "document": ".bin",
+    }
+    ext = ext_map.get(ftype, "")
+    base = f"{index:03d}_{ftype}{ext}"
+    base = re.sub(r"[^A-Za-z0-9._-]", "_", base)
+    if base not in used_names:
+        used_names.add(base)
+        return base
+    stem = f"{index:03d}_{ftype}"
+    n = 2
+    while f"{stem}_{n}{ext}" in used_names:
+        n += 1
+    name = f"{stem}_{n}{ext}"
+    used_names.add(name)
+    return name
+
+
 @restricted
 async def zip_download(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await _reply(update, "📦 ZIP download is not implemented yet.")
+    if not context.args:
+        await _reply(update, "Usage: /zip <code>")
+        return
+
+    code = context.args[0].strip()
+    owner_id = update.effective_user.id
+    session = db.get_session_by_code(code)
+    if not session or session["owner_id"] != owner_id:
+        await _reply(update, "Session not found.")
+        return
+    if is_expired(session):
+        await _reply(update, "This share has expired.")
+        return
+
+    items = db.get_items(session["id"])
+    if not items:
+        await _reply(update, "This session has no items.")
+        return
+
+    status_msg = await _reply(update, f"📦 Building ZIP for `{md(code)}`...", parse_mode="Markdown")
+
+    zip_buf = io.BytesIO()
+    manifest_lines = [f"Session: {session['code']} ({session.get('label') or 'Untitled'})", ""]
+    total_bytes = 0
+    added_files = 0
+    skipped_items = []
+    used_names: set[str] = set()
+
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for idx, item in enumerate(items, start=1):
+            if added_files >= ZIP_MAX_ITEMS:
+                skipped_items.append(f"#{idx} ({item['file_type']}): hit {ZIP_MAX_ITEMS}-item ZIP cap")
+                continue
+
+            ftype = item["file_type"]
+            if ftype == "text":
+                content = (item.get("caption") or "").encode("utf-8")
+                if total_bytes + len(content) > ZIP_MAX_BYTES:
+                    skipped_items.append(f"#{idx} (text): ZIP size cap reached")
+                    continue
+                arcname = _safe_zip_name(idx, item, used_names)
+                zf.writestr(arcname, content)
+                manifest_lines.append(f"{arcname} <- text")
+                total_bytes += len(content)
+                added_files += 1
+                continue
+
+            file_id = item.get("file_id")
+            if not file_id:
+                skipped_items.append(f"#{idx} ({ftype}): missing file_id")
+                continue
+
+            try:
+                tg_file = await context.bot.get_file(file_id)
+                data = bytes(await tg_file.download_as_bytearray())
+            except Exception as exc:
+                skipped_items.append(f"#{idx} ({ftype}): download failed ({type(exc).__name__})")
+                continue
+
+            if total_bytes + len(data) > ZIP_MAX_BYTES:
+                skipped_items.append(f"#{idx} ({ftype}): ZIP size cap reached")
+                continue
+
+            arcname = _safe_zip_name(idx, item, used_names)
+            zf.writestr(arcname, data)
+            manifest_lines.append(f"{arcname} <- {ftype}")
+            total_bytes += len(data)
+            added_files += 1
+
+        if skipped_items:
+            manifest_lines.append("")
+            manifest_lines.append("Skipped:")
+            manifest_lines.extend(f"- {line}" for line in skipped_items)
+        zf.writestr("manifest.txt", "\n".join(manifest_lines).encode("utf-8"))
+
+    zip_buf.seek(0)
+    filename = f"{session['code']}.zip"
+
+    try:
+        await update.effective_message.reply_document(
+            document=InputFile(zip_buf, filename=filename),
+            caption=f"📦 {added_files} file(s) archived"
+            + (f", {len(skipped_items)} skipped (see manifest.txt)." if skipped_items else "."),
+        )
+    except Exception:
+        await _reply(update, "⚠️ Failed to send ZIP (it may exceed Telegram's upload limit).")
+    finally:
+        if status_msg:
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+
+
+# ---------- Dead-file scanner (/scan) ----------
+async def _probe_item_alive(context: ContextTypes.DEFAULT_TYPE, item: dict) -> tuple[str, str]:
+    """Return ('alive', '') | ('dead', reason) | ('skipped', reason)."""
+    ftype = item.get("file_type")
+    if ftype == "text":
+        return "skipped", "text item"
+
+    file_id = item.get("file_id")
+    if not file_id:
+        return "dead", "missing file_id"
+
+    for attempt in range(3):
+        try:
+            await context.bot.get_file(file_id)
+            return "alive", ""
+        except RetryAfter as e:
+            await asyncio.sleep(float(e.retry_after) + 1.0)
+        except BadRequest as e:
+            msg = str(e).lower()
+            if "too big" in msg or "file is too big" in msg:
+                return "skipped", "file >20MB (Bot API limit)"
+            return "dead", str(e)
+        except TimedOut:
+            if attempt == 2:
+                return "skipped", "timeout"
+            await asyncio.sleep(1.5 * (attempt + 1))
+        except Exception as exc:
+            if attempt == 2:
+                return "skipped", type(exc).__name__
+            await asyncio.sleep(1.0)
+
+    return "skipped", "unknown"
+
+
+@restricted
+async def scan_dead(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await _reply(update, "Usage: /scan <code>  (or `/scan all`)", parse_mode="Markdown")
+        return
+
+    target = context.args[0].strip()
+    owner_id = update.effective_user.id
+
+    if target.lower() == "all":
+        sessions = db.list_sessions(owner_id, limit=200)
+        scope_label = "all sessions"
+    else:
+        session = db.get_session_by_code(target)
+        if not session or session["owner_id"] != owner_id:
+            await _reply(update, "Session not found.")
+            return
+        sessions = [session]
+        scope_label = f"`{md(session['code'])}`"
+
+    items_to_check = []
+    for s in sessions:
+        for item in db.get_items(s["id"]):
+            items_to_check.append((s["code"], item))
+
+    if not items_to_check:
+        await _reply(update, f"No items found in {scope_label}.", parse_mode="Markdown")
+        return
+
+    truncated = False
+    if len(items_to_check) > SCAN_MAX_ITEMS_PER_RUN:
+        items_to_check = items_to_check[:SCAN_MAX_ITEMS_PER_RUN]
+        truncated = True
+
+    status_msg = await _reply(
+        update,
+        f"🔍 Scanning {len(items_to_check)} item(s) in {scope_label}...",
+        parse_mode="Markdown",
+    )
+
+    alive_count = 0
+    skipped_count = 0
+    dead_items = []
+
+    for idx, (code, item) in enumerate(items_to_check):
+        state, reason = await _probe_item_alive(context, item)
+        if state == "alive":
+            alive_count += 1
+        elif state == "dead":
+            dead_items.append((item["id"], code, item.get("file_type") or "item", reason))
+        else:
+            skipped_count += 1
+
+        if idx > 0 and idx % 50 == 0 and status_msg:
+            try:
+                await status_msg.edit_text(
+                    f"🔍 Scanning {idx}/{len(items_to_check)}... ({len(dead_items)} dead so far)"
+                )
+            except Exception:
+                pass
+        await asyncio.sleep(SCAN_DELAY)
+
+    if status_msg:
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+
+    trunc_note = f"\n⚠️ Capped at {SCAN_MAX_ITEMS_PER_RUN} items per scan." if truncated else ""
+
+    if not dead_items:
+        await _reply(
+            update,
+            f"✅ Scan complete ({scope_label})\n"
+            f"• Alive: {alive_count}\n"
+            f"• Skipped (text/>20MB): {skipped_count}\n"
+            f"• Dead: 0{trunc_note}",
+            parse_mode="Markdown",
+        )
+        return
+
+    token = uuid.uuid4().hex[:10]
+    scans = context.user_data.setdefault("dead_scans", {})
+    scans[token] = [item_id for item_id, _, _, _ in dead_items]
+    if len(scans) > 10:
+        oldest_key = next(iter(scans))
+        scans.pop(oldest_key, None)
+
+    preview_lines = [
+        f"• #{item_id} (`{md(code)}`, {ftype}) — {md(reason)}"
+        for item_id, code, ftype, reason in dead_items[:15]
+    ]
+    more_line = f"\n…and {len(dead_items) - 15} more." if len(dead_items) > 15 else ""
+
+    keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(f"🗑 Remove {len(dead_items)} dead", callback_data=f"purge_dead:{token}:confirm"),
+            InlineKeyboardButton("❌ Cancel", callback_data=f"purge_dead:{token}:cancel"),
+        ]
+    ])
+
+    await _reply(
+        update,
+        f"⚠️ *Scan Results ({scope_label})*\n"
+        f"• Alive: {alive_count}\n"
+        f"• Skipped: {skipped_count}\n"
+        f"• Dead: *{len(dead_items)}*\n\n"
+        + "\n".join(preview_lines)
+        + more_line
+        + trunc_note,
+        parse_mode="Markdown",
+        reply_markup=keyboard,
+    )
+
+
+@restricted
+async def purge_dead_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    parts = query.data.split(":")
+    if len(parts) < 3:
+        return
+
+    _, token, action = parts[0], parts[1], parts[2]
+    scans = context.user_data.get("dead_scans", {})
+    item_ids = scans.pop(token, None)
+
+    if action == "cancel":
+        await query.edit_message_text("Cancelled dead-file cleanup.")
+        return
+
+    if not item_ids:
+        await query.edit_message_text("Scan expired or already cleaned.")
+        return
+
+    deleted = 0
+    for item_id in item_ids:
+        if db.delete_item(item_id):
+            deleted += 1
+
+    await query.edit_message_text(f"🗑 Removed {deleted} dead item(s) from the database.")
+
+
+# ---------- Bulk item deletion (/clean) ----------
+CLEAN_PAGE_SIZE = 8
+
+
+def _clean_key(code: str) -> str:
+    return f"clean_sel:{code.upper()}"
+
+
+def _build_clean_keyboard(code: str, items: list[dict], page: int, selected: set[int]) -> InlineKeyboardMarkup:
+    total = len(items)
+    total_pages = max(1, (total + CLEAN_PAGE_SIZE - 1) // CLEAN_PAGE_SIZE)
+    page = max(1, min(page, total_pages))
+    start = (page - 1) * CLEAN_PAGE_SIZE
+    chunk = items[start:start + CLEAN_PAGE_SIZE]
+
+    rows = []
+    for offset, item in enumerate(chunk, start=start + 1):
+        item_id = item["id"]
+        mark = "☑️" if item_id in selected else "☐"
+        ftype = item["file_type"]
+        rows.append([
+            InlineKeyboardButton(
+                f"{mark} #{offset} ({ftype})",
+                callback_data=f"clean_page:{code}:{page}:toggle:{item_id}",
+            )
+        ])
+
+    nav_row = []
+    if page > 1:
+        nav_row.append(InlineKeyboardButton("◀", callback_data=f"clean_page:{code}:{page-1}"))
+    nav_row.append(InlineKeyboardButton(f"{page}/{total_pages}", callback_data="noop"))
+    if page < total_pages:
+        nav_row.append(InlineKeyboardButton("▶", callback_data=f"clean_page:{code}:{page+1}"))
+    rows.append(nav_row)
+
+    rows.append([
+        InlineKeyboardButton(
+            f"🗑 Delete selected ({len(selected)})",
+            callback_data=f"clean_del:{code}:{page}",
+        )
+    ])
+    return InlineKeyboardMarkup(rows)
 
 
 @restricted
 async def clean_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await _reply(update, "🗑 Bulk item deletion is not implemented yet.")
+    if not context.args:
+        await _reply(update, "Usage: /clean <code>")
+        return
+
+    code = context.args[0].strip()
+    owner_id = update.effective_user.id
+    session = db.get_session_by_code(code)
+    if not session or session["owner_id"] != owner_id:
+        await _reply(update, "Session not found.")
+        return
+
+    items = db.get_items(session["id"])
+    if not items:
+        await _reply(update, "This session has no items to clean.")
+        return
+
+    key = _clean_key(session["code"])
+    context.user_data[key] = set()
+    keyboard = _build_clean_keyboard(session["code"], items, page=1, selected=set())
+    await _reply(
+        update,
+        f"🗑 *Bulk Delete — `{md(session['code'])}`*\nTap items to select, then delete:",
+        parse_mode="Markdown",
+        reply_markup=keyboard,
+    )
 
 
-async def filter_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer("Filters are not implemented yet.")
-
-
-async def clean_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer("Bulk delete is not implemented yet.")
-
-
+@restricted
 async def clean_page_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer("Bulk delete is not implemented yet.")
+    await query.answer()
+    parts = query.data.split(":")
+    if len(parts) < 3:
+        return
+
+    code = parts[1].strip()
+    page = int(parts[2])
+    owner_id = update.effective_user.id
+    session = db.get_session_by_code(code)
+    if not session or session["owner_id"] != owner_id:
+        await query.edit_message_text("Session not found.")
+        return
+
+    key = _clean_key(session["code"])
+    selected: set[int] = context.user_data.setdefault(key, set())
+
+    if len(parts) >= 5 and parts[3] == "toggle":
+        item_id = int(parts[4])
+        if item_id in selected:
+            selected.discard(item_id)
+        else:
+            selected.add(item_id)
+
+    items = db.get_items(session["id"])
+    if not items:
+        context.user_data.pop(key, None)
+        await query.edit_message_text("Session has no items left.")
+        return
+
+    keyboard = _build_clean_keyboard(session["code"], items, page=page, selected=selected)
+    await query.edit_message_text(
+        f"🗑 *Bulk Delete — `{md(session['code'])}`*\nTap items to select, then delete:",
+        parse_mode="Markdown",
+        reply_markup=keyboard,
+    )
+
+
+@restricted
+async def clean_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    parts = query.data.split(":")
+    code = parts[1].strip() if len(parts) >= 2 else ""
+    page = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 1
+
+    owner_id = update.effective_user.id
+    session = db.get_session_by_code(code)
+    if not session or session["owner_id"] != owner_id:
+        await query.answer("Session not found.", show_alert=True)
+        return
+
+    key = _clean_key(session["code"])
+    selected: set[int] = context.user_data.get(key, set())
+    if not selected:
+        await query.answer("Select at least one item first.", show_alert=True)
+        return
+
+    deleted = 0
+    for item_id in list(selected):
+        if db.delete_item(item_id):
+            deleted += 1
+
+    context.user_data.pop(key, None)
+    await query.answer(f"Deleted {deleted} item(s).")
+
+    remaining_items = db.get_items(session["id"])
+    if not remaining_items:
+        await query.edit_message_text(f"🗑 Deleted {deleted} item(s). Session is now empty.")
+        return
+
+    keyboard = _build_clean_keyboard(session["code"], remaining_items, page=page, selected=set())
+    await query.edit_message_text(
+        f"🗑 Deleted {deleted} item(s) from `{md(session['code'])}`.\nRemaining items:",
+        parse_mode="Markdown",
+        reply_markup=keyboard,
+    )
