@@ -2,7 +2,13 @@ import asyncio
 import time
 from urllib.parse import quote
 
-from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
+from telegram import (
+    Update,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    InputMediaPhoto,
+    InputMediaVideo,
+)
 from telegram.ext import ContextTypes
 from telegram.error import TimedOut, RetryAfter
 
@@ -22,7 +28,8 @@ SEND_METHOD = {
 PAGE_SIZE = 10
 JUMP_SIZE = 30
 FLOOD_DELAY = 3.5
-ALBUM_DELAY = 0.2
+ALBUM_DELAY = 0.25
+ALBUM_MAX_SIZE = 10
 
 # ---------- upload pacing & flood-wait coordination ----------
 UPLOAD_DELAY = 1.2
@@ -32,19 +39,48 @@ _vault_cooldown_until = 0.0
 _vault_notice_until = 0.0
 _chat_cooldown_until: dict[int, float] = {}
 
-# ---------- batched upload confirmations ----------
-UPLOAD_BATCH_DELAY = 2.0
+# ---------- mid-batch /stop abort state ----------
+_stopped_sessions: dict[int, set[int]] = {}
+_stop_notice_shown: set[tuple[int, int]] = set()
+
+
+def request_stop_uploads(owner_id: int, session_id: int | None):
+    """Call from /stop so queued uploads in a huge batch are dropped immediately."""
+    if session_id is None:
+        return
+    _stopped_sessions.setdefault(owner_id, set()).add(session_id)
+
+
+def clear_stop_uploads(owner_id: int, session_id: int | None = None):
+    if session_id is None:
+        _stopped_sessions.pop(owner_id, None)
+        return
+    bucket = _stopped_sessions.get(owner_id)
+    if bucket:
+        bucket.discard(session_id)
+
+
+def _is_upload_stopped(owner_id: int, session_id: int) -> bool:
+    return session_id in _stopped_sessions.get(owner_id, set())
+
+
+# ---------- milestone progress confirmations ----------
+PROGRESS_MILESTONE = 25
+UPLOAD_BATCH_DELAY = 4.0
 _pending_uploads = {}
 
 
-async def _send_batched_confirmation(context: ContextTypes.DEFAULT_TYPE):
-    chat_id = context.job.data["chat_id"]
-    if chat_id not in _pending_uploads:
+async def _emit_progress_message(context: ContextTypes.DEFAULT_TYPE, chat_id: int, final: bool = False):
+    pending = _pending_uploads.get(chat_id)
+    if not pending:
         return
-    pending = _pending_uploads[chat_id]
+
     count = pending["count"]
     session_id = pending.get("session_id")
-    del _pending_uploads[chat_id]
+    progress_msg_id = pending.get("progress_msg_id")
+
+    if count <= 0 and not final:
+        return
 
     total_in_session = None
     if session_id is not None:
@@ -53,38 +89,90 @@ async def _send_batched_confirmation(context: ContextTypes.DEFAULT_TYPE):
         except Exception:
             total_in_session = None
 
-    if total_in_session is not None:
-        text = (
-            f"✅ Saved {count} item{'s' if count > 1 else ''} to current session "
-            f"(total: {total_in_session})."
-        )
+    if final:
+        del _pending_uploads[chat_id]
+        if total_in_session is not None:
+            text = f"🛑 Session stopped — total saved: {total_in_session} item{'s' if total_in_session != 1 else ''}."
+        else:
+            text = "🛑 Session stopped."
     else:
-        text = f"✅ Saved {count} item{'s' if count > 1 else ''} to current session."
+        pending["count"] = 0
+        if total_in_session is not None:
+            text = f"⏳ Progress: +{count} saved (total in session: {total_in_session})."
+        else:
+            text = f"⏳ Progress: +{count} saved."
 
-    try:
-        await context.bot.send_message(chat_id=chat_id, text=text)
-    except RetryAfter as e:
-        await asyncio.sleep(e.retry_after + 1)
+    for _ in range(2):
         try:
-            await context.bot.send_message(chat_id=chat_id, text=text)
+            if progress_msg_id and not final:
+                await context.bot.edit_message_text(chat_id=chat_id, message_id=progress_msg_id, text=text)
+            else:
+                sent = await context.bot.send_message(chat_id=chat_id, text=text)
+                if not final and chat_id in _pending_uploads:
+                    _pending_uploads[chat_id]["progress_msg_id"] = sent.message_id
+            return
+        except RetryAfter as e:
+            await asyncio.sleep(float(e.retry_after) + 1.0)
         except Exception:
-            pass
+            if progress_msg_id and not final:
+                progress_msg_id = None
+            else:
+                return
+
+
+async def _send_batched_confirmation(context: ContextTypes.DEFAULT_TYPE):
+    chat_id = context.job.data["chat_id"]
+    pending = _pending_uploads.get(chat_id)
+    if not pending:
+        return
+    if pending["count"] < PROGRESS_MILESTONE:
+        # Keep accumulating until the milestone or until /stop flushes.
+        return
+    await _emit_progress_message(context, chat_id, final=False)
+
+
+async def flush_upload_progress(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
+    pending = _pending_uploads.get(chat_id)
+    if not pending:
+        return
+    if pending.get("job"):
+        pending["job"].schedule_removal()
+        pending["job"] = None
+    await _emit_progress_message(context, chat_id, final=True)
 
 
 def _schedule_upload_confirmation(update: Update, context: ContextTypes.DEFAULT_TYPE, session_id: int):
     chat_id = update.effective_chat.id
     if chat_id not in _pending_uploads:
-        _pending_uploads[chat_id] = {"count": 0, "job": None, "session_id": session_id}
-    _pending_uploads[chat_id]["count"] += 1
-    _pending_uploads[chat_id]["session_id"] = session_id
-    if _pending_uploads[chat_id]["job"]:
-        _pending_uploads[chat_id]["job"].schedule_removal()
-    job = context.job_queue.run_once(
-        _send_batched_confirmation,
-        UPLOAD_BATCH_DELAY,
-        data={"chat_id": chat_id},
-    )
-    _pending_uploads[chat_id]["job"] = job
+        _pending_uploads[chat_id] = {
+            "count": 0,
+            "job": None,
+            "session_id": session_id,
+            "progress_msg_id": None,
+        }
+    pending = _pending_uploads[chat_id]
+    pending["count"] += 1
+    pending["session_id"] = session_id
+
+    if pending["count"] >= PROGRESS_MILESTONE:
+        if pending["job"]:
+            pending["job"].schedule_removal()
+            pending["job"] = None
+        if context.job_queue:
+            pending["job"] = context.job_queue.run_once(
+                _send_batched_confirmation,
+                0.5,
+                data={"chat_id": chat_id},
+            )
+    else:
+        if pending["job"]:
+            pending["job"].schedule_removal()
+        if context.job_queue:
+            pending["job"] = context.job_queue.run_once(
+                _send_batched_confirmation,
+                UPLOAD_BATCH_DELAY,
+                data={"chat_id": chat_id},
+            )
 # -----------------------------------------------
 
 
@@ -136,12 +224,25 @@ async def handle_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     session = db.get_active_session(owner_id)
     if not session:
+        # If the user just ran /stop while 300 videos were queued, drop the rest quietly.
+        if _stopped_sessions.get(owner_id):
+            return
         session = db.create_session(owner_id)
         await message.reply_text(
             f"📥 No open session — started one automatically "
             f"(code `{session['code']}`). Send /stop when done.",
             parse_mode="Markdown",
         )
+
+    if _is_upload_stopped(owner_id, session["id"]):
+        notice_key = (owner_id, session["id"])
+        if notice_key not in _stop_notice_shown:
+            _stop_notice_shown.add(notice_key)
+            try:
+                await message.reply_text("🛑 Stopped — skipping remaining queued uploads.")
+            except Exception:
+                pass
+        return
 
     if settings["dedup_enabled"] and file_unique_id and db.is_duplicate_in_session(session["id"], file_unique_id):
         await message.reply_text("⚠️ Duplicate — already in this session, skipped.")
@@ -153,6 +254,9 @@ async def handle_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     vault_message = None
 
     async with _vault_lock:
+        if _is_upload_stopped(owner_id, session["id"]):
+            return
+
         for attempt in range(MAX_UPLOAD_RETRIES):
             remaining = _vault_cooldown_until - time.monotonic()
             if remaining > 0:
@@ -183,7 +287,15 @@ async def handle_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await message.reply_text("⚠️ Upload failed after multiple retries. Please try again later.")
         return
 
-    db.add_item(session["id"], VAULT_CHANNEL_ID, vault_message.message_id, file_type, caption, file_unique_id)
+    db.add_item(
+        session["id"],
+        VAULT_CHANNEL_ID,
+        vault_message.message_id,
+        file_type,
+        caption,
+        file_unique_id,
+        file_id=file_id,
+    )
     _schedule_upload_confirmation(update, context, session["id"])
 
 
@@ -198,6 +310,8 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     session = db.get_active_session(owner_id)
     if not session:
+        if _stopped_sessions.get(owner_id):
+            return
         session = db.create_session(owner_id)
         await message.reply_text(
             f"📥 No open session — started one automatically "
@@ -205,8 +319,14 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             parse_mode="Markdown",
         )
 
+    if _is_upload_stopped(owner_id, session["id"]):
+        return
+
     vault_message = None
     async with _vault_lock:
+        if _is_upload_stopped(owner_id, session["id"]):
+            return
+
         for attempt in range(MAX_UPLOAD_RETRIES):
             remaining = _vault_cooldown_until - time.monotonic()
             if remaining > 0:
@@ -282,6 +402,93 @@ def build_pagination_keyboard(code: str, page: int, total_pages: int) -> InlineK
     return InlineKeyboardMarkup(rows)
 
 
+async def _copy_single_with_retry(update: Update, context: ContextTypes.DEFAULT_TYPE, chat_id: int, item: dict, notified_ref: list):
+    for attempt in range(3):
+        chat_wait = _chat_cooldown_until.get(chat_id, 0.0) - time.monotonic()
+        if chat_wait > 0:
+            await asyncio.sleep(chat_wait)
+
+        try:
+            copied = await context.bot.copy_message(
+                chat_id=chat_id,
+                from_chat_id=item["vault_chat_id"],
+                message_id=item["vault_message_id"],
+                caption="",
+            )
+            try:
+                db.add_delivered_item(item["id"], chat_id, copied.message_id)
+            except Exception:
+                pass
+            return
+        except RetryAfter as e:
+            wait_time = float(e.retry_after) + 1.5
+            _chat_cooldown_until[chat_id] = time.monotonic() + wait_time
+            if not notified_ref[0]:
+                notified_ref[0] = True
+                try:
+                    await _reply(update, f"⏳ Rate limited — waiting {int(wait_time)}s before continuing delivery...")
+                except Exception:
+                    pass
+            await asyncio.sleep(wait_time)
+        except TimedOut:
+            if attempt == 2:
+                await _reply(update, "⚠️ Delivery timed out. Skipping item...")
+                return
+            await asyncio.sleep(2 * (attempt + 1))
+
+
+async def _send_media_group_with_retry(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    batch: list[dict],
+    notified_ref: list,
+):
+    media = []
+    for b_item in batch:
+        file_id = b_item.get("file_id")
+        if not file_id:
+            return False
+        if b_item["file_type"] == "photo":
+            media.append(InputMediaPhoto(media=file_id))
+        elif b_item["file_type"] == "video":
+            media.append(InputMediaVideo(media=file_id))
+        else:
+            return False
+
+    for attempt in range(3):
+        chat_wait = _chat_cooldown_until.get(chat_id, 0.0) - time.monotonic()
+        if chat_wait > 0:
+            await asyncio.sleep(chat_wait)
+
+        try:
+            sent_messages = await context.bot.send_media_group(chat_id=chat_id, media=media)
+            for b_item, msg in zip(batch, sent_messages):
+                try:
+                    db.add_delivered_item(b_item["id"], chat_id, msg.message_id)
+                except Exception:
+                    pass
+            return True
+        except RetryAfter as e:
+            wait_time = float(e.retry_after) + 1.5
+            _chat_cooldown_until[chat_id] = time.monotonic() + wait_time
+            if not notified_ref[0]:
+                notified_ref[0] = True
+                try:
+                    await _reply(update, f"⏳ Rate limited — waiting {int(wait_time)}s before continuing delivery...")
+                except Exception:
+                    pass
+            await asyncio.sleep(wait_time)
+        except TimedOut:
+            if attempt == 2:
+                return False
+            await asyncio.sleep(2 * (attempt + 1))
+        except Exception:
+            return False
+
+    return False
+
+
 async def _send_page(update: Update, context: ContextTypes.DEFAULT_TYPE, session: dict, code: str, page: int):
     all_items = db.get_items(session["id"])
     total = len(all_items)
@@ -296,47 +503,37 @@ async def _send_page(update: Update, context: ContextTypes.DEFAULT_TYPE, session
 
     groupable_types = {"photo", "video"}
     idx = 0
-    notified_cooldown = False
+    notified_ref = [False]
 
     while idx < len(chunk):
         item = chunk[idx]
 
-        chat_wait = _chat_cooldown_until.get(chat_id, 0.0) - time.monotonic()
-        if chat_wait > 0:
-            await asyncio.sleep(chat_wait)
-        elif idx > 0:
-            await asyncio.sleep(FLOOD_DELAY if not settings["album_grouping"] else ALBUM_DELAY)
+        if idx > 0:
+            await asyncio.sleep(FLOOD_DELAY)
 
-        try:
-            await context.bot.copy_message(
-                chat_id=chat_id,
-                from_chat_id=item["vault_chat_id"],
-                message_id=item["vault_message_id"],
-                caption="",
-            )
-            idx += 1
-        except RetryAfter as e:
-            wait_time = e.retry_after + 1.5
-            _chat_cooldown_until[chat_id] = time.monotonic() + wait_time
-            if not notified_cooldown:
-                notified_cooldown = True
-                try:
-                    await _reply(update, f"⏳ Rate limited — waiting {int(wait_time)}s before continuing delivery...")
-                except Exception:
-                    pass
-            await asyncio.sleep(wait_time)
-            try:
-                await context.bot.copy_message(
-                    chat_id=chat_id,
-                    from_chat_id=item["vault_chat_id"],
-                    message_id=item["vault_message_id"],
-                    caption="",
+        if settings["album_grouping"] and item["file_type"] in groupable_types:
+            batch = []
+            while (
+                idx < len(chunk)
+                and len(batch) < ALBUM_MAX_SIZE
+                and chunk[idx]["file_type"] in groupable_types
+            ):
+                batch.append(chunk[idx])
+                idx += 1
+
+            if len(batch) >= 2 and all(b.get("file_id") for b in batch):
+                grouped_ok = await _send_media_group_with_retry(
+                    update, context, chat_id, batch, notified_ref
                 )
-            except Exception:
-                pass
-            idx += 1
-        except TimedOut:
-            await _reply(update, "⚠️ Delivery timed out. Skipping item...")
+                if grouped_ok:
+                    continue
+
+            for b_idx, b_item in enumerate(batch):
+                if b_idx > 0:
+                    await asyncio.sleep(ALBUM_DELAY)
+                await _copy_single_with_retry(update, context, chat_id, b_item, notified_ref)
+        else:
+            await _copy_single_with_retry(update, context, chat_id, item, notified_ref)
             idx += 1
 
     keyboard = build_pagination_keyboard(code, page, total_pages)
@@ -543,6 +740,7 @@ async def card_edit_callback(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await query.message.reply_text("Session not found.")
         return
     db.reopen_session(owner_id, session["id"])
+    clear_stop_uploads(owner_id, session["id"])
     await query.message.reply_text(f"Reopened `{code}`. Send more files, then /stop.", parse_mode="Markdown")
 
 
