@@ -21,8 +21,42 @@ from config import BOT_TOKEN, FILE_CODE_PREFIX
 import session, access, items, settings
 from utils import restricted
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
+TOKEN_PATTERN = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
+
+
+class RedactBotTokenFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = TOKEN_PATTERN.sub("bot[REDACTED]", record.msg)
+        if record.args:
+            if isinstance(record.args, dict):
+                record.args = {
+                    k: TOKEN_PATTERN.sub("bot[REDACTED]", v) if isinstance(v, str) else v
+                    for k, v in record.args.items()
+                }
+            elif isinstance(record.args, tuple):
+                record.args = tuple(
+                    TOKEN_PATTERN.sub("bot[REDACTED]", a) if isinstance(a, str) else a
+                    for a in record.args
+                )
+        return True
+
+
+def configure_logging() -> logging.Logger:
+    logging.basicConfig(level=logging.INFO)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+
+    token_filter = RedactBotTokenFilter()
+    root_logger = logging.getLogger()
+    root_logger.addFilter(token_filter)
+    for handler in root_logger.handlers:
+        handler.addFilter(token_filter)
+
+    return logging.getLogger(__name__)
+
+
+logger = configure_logging()
 
 HELP_TEXT = """
 *Ghost's Inventory (personal build) – all commands*
