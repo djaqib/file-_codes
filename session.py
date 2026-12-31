@@ -21,6 +21,20 @@ def _cancel_keyboard() -> InlineKeyboardMarkup:
         [[InlineKeyboardButton("❌ Cancel", callback_data="create:cancel")]]
     )
 
+@restricted
+async def stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    owner_id = update.effective_user.id
+    closed = db.close_active_session(owner_id)
+    if not closed:
+        await update.effective_message.reply_text("No open session to close.")
+        return
+    from items import request_stop_uploads, flush_upload_progress, send_management_card
+
+    request_stop_uploads(owner_id, closed["id"])
+    if update.effective_chat:
+        await flush_upload_progress(context, update.effective_chat.id)
+    await send_management_card(update, context, closed["code"], saved=True)
+
 
 @restricted
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
