@@ -16,16 +16,22 @@ def _required_int_env(name: str) -> int:
         raise RuntimeError(f"Environment variable {name} must be an integer, got: {raw!r}") from exc
 
 
+def _parse_user_ids(raw: str) -> set[int]:
+    ids: set[int] = set()
+    for uid in raw.split(","):
+        cleaned = uid.strip().strip('"').strip("'")
+        if not cleaned:
+            continue
+        ids.add(int(cleaned))
+    return ids
+
+
 # --- Telegram ---
 BOT_TOKEN = _required_env("BOT_TOKEN")
 
 # Only these Telegram user IDs may use the bot at all.
 # Comma-separated in the env var, e.g. "111111,222222"
-ALLOWED_USER_IDS = {
-    int(uid.strip())
-    for uid in os.environ.get("ALLOWED_USER_IDS", "").split(",")
-    if uid.strip()
-}
+ALLOWED_USER_IDS = _parse_user_ids(os.environ.get("ALLOWED_USER_IDS", ""))
 
 # Private channel the bot forwards files into for permanent storage.
 # The bot account must be an admin of this channel.
