@@ -1,4 +1,5 @@
 import asyncio
+import time
 from urllib.parse import quote
 
 from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
@@ -23,6 +24,14 @@ JUMP_SIZE = 30
 FLOOD_DELAY = 3.5
 ALBUM_DELAY = 0.2
 
+# ---------- upload pacing & flood-wait coordination ----------
+UPLOAD_DELAY = 1.2
+MAX_UPLOAD_RETRIES = 5
+_vault_lock = asyncio.Lock()
+_vault_cooldown_until = 0.0
+_vault_notice_until = 0.0
+_chat_cooldown_until: dict[int, float] = {}
+
 # ---------- batched upload confirmations ----------
 UPLOAD_BATCH_DELAY = 2.0
 _pending_uploads = {}
@@ -32,17 +41,42 @@ async def _send_batched_confirmation(context: ContextTypes.DEFAULT_TYPE):
     chat_id = context.job.data["chat_id"]
     if chat_id not in _pending_uploads:
         return
-    count = _pending_uploads[chat_id]["count"]
+    pending = _pending_uploads[chat_id]
+    count = pending["count"]
+    session_id = pending.get("session_id")
     del _pending_uploads[chat_id]
-    text = f"✅ Saved {count} item{'s' if count > 1 else ''} to current session."
-    await context.bot.send_message(chat_id=chat_id, text=text)
+
+    total_in_session = None
+    if session_id is not None:
+        try:
+            total_in_session = len(db.get_items(session_id))
+        except Exception:
+            total_in_session = None
+
+    if total_in_session is not None:
+        text = (
+            f"✅ Saved {count} item{'s' if count > 1 else ''} to current session "
+            f"(total: {total_in_session})."
+        )
+    else:
+        text = f"✅ Saved {count} item{'s' if count > 1 else ''} to current session."
+
+    try:
+        await context.bot.send_message(chat_id=chat_id, text=text)
+    except RetryAfter as e:
+        await asyncio.sleep(e.retry_after + 1)
+        try:
+            await context.bot.send_message(chat_id=chat_id, text=text)
+        except Exception:
+            pass
 
 
-def _schedule_upload_confirmation(update: Update, context: ContextTypes.DEFAULT_TYPE):
+def _schedule_upload_confirmation(update: Update, context: ContextTypes.DEFAULT_TYPE, session_id: int):
     chat_id = update.effective_chat.id
     if chat_id not in _pending_uploads:
-        _pending_uploads[chat_id] = {"count": 0, "job": None}
+        _pending_uploads[chat_id] = {"count": 0, "job": None, "session_id": session_id}
     _pending_uploads[chat_id]["count"] += 1
+    _pending_uploads[chat_id]["session_id"] = session_id
     if _pending_uploads[chat_id]["job"]:
         _pending_uploads[chat_id]["job"].schedule_removal()
     job = context.job_queue.run_once(
@@ -52,6 +86,27 @@ def _schedule_upload_confirmation(update: Update, context: ContextTypes.DEFAULT_
     )
     _pending_uploads[chat_id]["job"] = job
 # -----------------------------------------------
+
+
+async def _wait_for_vault_cooldown(message, retry_after: float):
+    global _vault_cooldown_until, _vault_notice_until
+    now = time.monotonic()
+    until = now + retry_after + 1.5
+    if until > _vault_cooldown_until:
+        _vault_cooldown_until = until
+
+    if now >= _vault_notice_until:
+        _vault_notice_until = now + max(15.0, retry_after)
+        try:
+            await message.reply_text(
+                f"⏳ Vault rate limited — pausing uploads for ~{int(retry_after + 1)}s..."
+            )
+        except Exception:
+            pass
+
+    sleep_for = max(0.0, _vault_cooldown_until - time.monotonic())
+    if sleep_for > 0:
+        await asyncio.sleep(sleep_for)
 
 
 async def _reply(update: Update, text: str, **kwargs):
@@ -97,27 +152,39 @@ async def handle_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
     send = getattr(context.bot, SEND_METHOD[file_type])
     vault_message = None
 
-    for attempt in range(3):
-        try:
-            vault_message = await send(chat_id=VAULT_CHANNEL_ID, **{file_type: file_id}, caption=caption)
-            break
-        except TimedOut:
-            if attempt == 2:
-                await message.reply_text("⚠️ Upload timed out — file too large or connection too slow. Try again later.")
-                return
-            await message.reply_text(f"⏳ Retry {attempt + 1}/2 — upload timed out, waiting before retry...")
-            await asyncio.sleep(5)
-        except RetryAfter as e:
-            wait_time = e.retry_after + 1
-            await message.reply_text(f"⏳ Rate limited — waiting {wait_time}s before retry...")
-            await asyncio.sleep(wait_time)
+    async with _vault_lock:
+        for attempt in range(MAX_UPLOAD_RETRIES):
+            remaining = _vault_cooldown_until - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+
+            try:
+                vault_message = await send(
+                    chat_id=VAULT_CHANNEL_ID,
+                    **{file_type: file_id},
+                    caption=caption,
+                )
+                await asyncio.sleep(UPLOAD_DELAY)
+                break
+            except TimedOut:
+                if attempt == MAX_UPLOAD_RETRIES - 1:
+                    await message.reply_text(
+                        "⚠️ Upload timed out — file too large or connection too slow. Try again later."
+                    )
+                    return
+                await asyncio.sleep(5 * (attempt + 1))
+            except RetryAfter as e:
+                if attempt == MAX_UPLOAD_RETRIES - 1:
+                    await message.reply_text("⚠️ Still rate limited after retries. Try again in a minute.")
+                    return
+                await _wait_for_vault_cooldown(message, float(e.retry_after))
 
     if vault_message is None:
         await message.reply_text("⚠️ Upload failed after multiple retries. Please try again later.")
         return
 
     db.add_item(session["id"], VAULT_CHANNEL_ID, vault_message.message_id, file_type, caption, file_unique_id)
-    _schedule_upload_confirmation(update, context)
+    _schedule_upload_confirmation(update, context, session["id"])
 
 
 @restricted
@@ -139,24 +206,33 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
 
     vault_message = None
-    for attempt in range(3):
-        try:
-            vault_message = await context.bot.send_message(chat_id=VAULT_CHANNEL_ID, text=message.text)
-            break
-        except TimedOut:
-            if attempt == 2:
-                await message.reply_text("⚠️ Upload timed out. Please try again later.")
-                return
-            await asyncio.sleep(2)
-        except RetryAfter as e:
-            await asyncio.sleep(e.retry_after + 1)
+    async with _vault_lock:
+        for attempt in range(MAX_UPLOAD_RETRIES):
+            remaining = _vault_cooldown_until - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+
+            try:
+                vault_message = await context.bot.send_message(chat_id=VAULT_CHANNEL_ID, text=message.text)
+                await asyncio.sleep(UPLOAD_DELAY)
+                break
+            except TimedOut:
+                if attempt == MAX_UPLOAD_RETRIES - 1:
+                    await message.reply_text("⚠️ Upload timed out. Please try again later.")
+                    return
+                await asyncio.sleep(2 * (attempt + 1))
+            except RetryAfter as e:
+                if attempt == MAX_UPLOAD_RETRIES - 1:
+                    await message.reply_text("⚠️ Still rate limited after retries. Try again in a minute.")
+                    return
+                await _wait_for_vault_cooldown(message, float(e.retry_after))
 
     if vault_message is None:
         await message.reply_text("⚠️ Failed to save text. Please try again.")
         return
 
     db.add_item(session["id"], VAULT_CHANNEL_ID, vault_message.message_id, "text", message.text, None)
-    _schedule_upload_confirmation(update, context)
+    _schedule_upload_confirmation(update, context, session["id"])
 
 
 @restricted
@@ -217,63 +293,37 @@ async def _send_page(update: Update, context: ContextTypes.DEFAULT_TYPE, session
     owner_id = update.effective_user.id
     settings = db.get_settings(owner_id)
     chat_id = update.effective_chat.id
-    
+
     groupable_types = {"photo", "video"}
     idx = 0
-    
+    notified_cooldown = False
+
     while idx < len(chunk):
         item = chunk[idx]
-        
-        if idx > 0:
-            await asyncio.sleep(FLOOD_DELAY)
-        
+
+        chat_wait = _chat_cooldown_until.get(chat_id, 0.0) - time.monotonic()
+        if chat_wait > 0:
+            await asyncio.sleep(chat_wait)
+        elif idx > 0:
+            await asyncio.sleep(FLOOD_DELAY if not settings["album_grouping"] else ALBUM_DELAY)
+
         try:
-            if settings["album_grouping"] and item["file_type"] in groupable_types:
-                await context.bot.copy_message(
-                    chat_id=chat_id,
-                    from_chat_id=item["vault_chat_id"],
-                    message_id=item["vault_message_id"],
-                    caption="",
-                )
-                idx += 1
-                
-                while idx < len(chunk) and chunk[idx]["file_type"] in groupable_types:
-                    await asyncio.sleep(ALBUM_DELAY)
-                    try:
-                        await context.bot.copy_message(
-                            chat_id=chat_id,
-                            from_chat_id=chunk[idx]["vault_chat_id"],
-                            message_id=chunk[idx]["vault_message_id"],
-                            caption="",
-                        )
-                    except RetryAfter as e:
-                        wait_time = e.retry_after + 1
-                        await _reply(update, f"⏳ Rate limited — waiting {wait_time}s before continuing delivery...")
-                        await asyncio.sleep(wait_time)
-                        try:
-                            await context.bot.copy_message(
-                                chat_id=chat_id,
-                                from_chat_id=chunk[idx]["vault_chat_id"],
-                                message_id=chunk[idx]["vault_message_id"],
-                                caption="",
-                            )
-                        except Exception:
-                            pass
-                    except TimedOut:
-                        await _reply(update, "⚠️ Delivery timed out. Skipping item...")
-                    idx += 1
-            else:
-                await context.bot.copy_message(
-                    chat_id=chat_id,
-                    from_chat_id=item["vault_chat_id"],
-                    message_id=item["vault_message_id"],
-                    caption="",
-                )
-                idx += 1
-                
+            await context.bot.copy_message(
+                chat_id=chat_id,
+                from_chat_id=item["vault_chat_id"],
+                message_id=item["vault_message_id"],
+                caption="",
+            )
+            idx += 1
         except RetryAfter as e:
-            wait_time = e.retry_after + 1
-            await _reply(update, f"⏳ Rate limited — waiting {wait_time}s before continuing delivery...")
+            wait_time = e.retry_after + 1.5
+            _chat_cooldown_until[chat_id] = time.monotonic() + wait_time
+            if not notified_cooldown:
+                notified_cooldown = True
+                try:
+                    await _reply(update, f"⏳ Rate limited — waiting {int(wait_time)}s before continuing delivery...")
+                except Exception:
+                    pass
             await asyncio.sleep(wait_time)
             try:
                 await context.bot.copy_message(
@@ -282,9 +332,9 @@ async def _send_page(update: Update, context: ContextTypes.DEFAULT_TYPE, session
                     message_id=item["vault_message_id"],
                     caption="",
                 )
-                idx += 1
             except Exception:
-                idx += 1
+                pass
+            idx += 1
         except TimedOut:
             await _reply(update, "⚠️ Delivery timed out. Skipping item...")
             idx += 1
